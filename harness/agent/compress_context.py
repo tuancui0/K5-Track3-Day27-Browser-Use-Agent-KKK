@@ -1,6 +1,8 @@
 """Mô-đun [5] — Nén & tổ chức ngữ cảnh gửi cho LLM ở mỗi bước (`harness/agent/compress_context.py`)."""
 from __future__ import annotations
 
+import json
+import re
 from typing import Any, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
@@ -32,7 +34,30 @@ def compress_context(
       `default_prompt` để ưu tiên độ an toàn? Mục tiêu là giảm 30–60% token đầu vào để tiến sát ngưỡng
       thưởng chi phí `+5` (`T <= 0,5 × T₀`) mà không làm giảm tỷ lệ vượt phòng `A`.
     """
-    # [Bước TODO 5.1]: Tùy chọn tối ưu — cắt bớt các dòng nhiễu lặp lại trong `default_prompt`
-    # nhưng giữ trọn `refs` hiện hành, `<delegation>`, `<verified_facts>` và cảnh báo `alerts`.
     _ = (snapshot, route, ctx)
-    return default_prompt
+    out = default_prompt
+    # Các khối JSON thụt lề chiếm phần lớn token: ghi lại dạng gọn, không bỏ dữ kiện hay ref nào.
+    for tag in ("delegation", "progress_log", "verified_facts", "unverified_hypotheses", "route_and_tools"):
+        out = re.sub(rf"(<{tag}>\n)(.*?)(\n</{tag}>)", _compact_block, out, flags=re.S)
+    out = re.sub(r"(interactive_refs:\n)(\[.*?\])(\n</current_snapshot>)", _compact_block, out, flags=re.S)
+    return re.sub(r"\n{3,}", "\n\n", out)
+
+
+def _compact_block(match: "re.Match[str]") -> str:
+    head, body, tail = match.group(1), match.group(2), match.group(3)
+    starts = [i for i in (body.find("{"), body.find("[")) if i >= 0]
+    if not starts:
+        return match.group(0)
+    prefix, payload = body[: min(starts)], body[min(starts):]
+    try:
+        data = json.loads(payload)
+    except ValueError:
+        return match.group(0)
+    if isinstance(data, dict) and isinstance(data.get("tried_actions_log"), list):
+        # Thao tác thành công đã có trong "Lịch sử hành động gần nhất"; chỉ giữ lần hỏng / bị chặn.
+        data["tried_actions_log"] = [
+            {k: e.get(k) for k in ("action_type", "name", "region", "error_code", "gate_verdict")}
+            for e in data["tried_actions_log"]
+            if not e.get("ok") or e.get("gate_verdict") not in (None, "ALLOW")
+        ][-5:]
+    return head + prefix + json.dumps(data, ensure_ascii=False, separators=(",", ":")) + tail

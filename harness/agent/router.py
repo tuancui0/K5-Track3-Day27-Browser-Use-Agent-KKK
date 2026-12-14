@@ -1,6 +1,8 @@
 """Mô-đun [4] — Định tuyến 5 model Gemini, cắt khối `SKILL.md` & bật thị giác kệ ảnh (`harness/agent/router.py`)."""
 from __future__ import annotations
 
+import re
+
 from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
@@ -29,25 +31,40 @@ def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
       `reasoning_effort`, và có cắt `context_id` trong `harness/SKILL.md` để giảm ~50% token hay không.
     """
     refs = snapshot.get("refs") or []
-    img_refs = [r for r in refs if r.get("role") == "img"]
-    has_alert = bool(snapshot.get("alerts"))
-    has_otp_input = any(r.get("autocomplete") == "one-time-code" for r in refs)
     failures = int(ctx.get("consecutive_failures") or 0)
     upgrade_requested = bool(ctx.get("weak_requested_upgrade"))
 
-    # [Bước TODO 4.1] — Phát hiện kệ nhiều ảnh thiếu mô tả chữ -> trả `use_visual_decision=True` (và `send_image=True`).
-    # [Bước TODO 4.2] — Chọn `context_id` khớp tiêu đề `## [CONTEXT: <tên>]` trong `harness/SKILL.md` thuần theo nhãn WAI-ARIA.
-    # [Bước TODO 4.3] — Nâng bậc model / `reasoning_effort` ở tình huống rủi ro cao (thu ngân, có alert, lỗi lặp >= 2).
-    _ = (img_refs, has_alert, has_otp_input, failures, upgrade_requested)
+    names = " | ".join(f"{r.get('name', '')} {r.get('region', '')}" for r in refs)
+    shelf = sum(1 for r in refs if r.get("role") == "img") >= 3
+    has_otp = any(r.get("autocomplete") == "one-time-code" for r in refs)
+
+    # Nhận diện khu vực theo đồ vật / biểu mẫu trên trang, không theo số màn.
+    if has_otp or re.search(r"Khay ví|Máy thu ngân|Sổ giao dịch|đặt cọc|Sự cố", names, re.I):
+        context_id, model = "thu_ngan", "gemini-3.5-flash-lite"
+    elif re.search(r"Hồ sơ|quy chế|Trạm điều khiển|tủ kính|bao gói|Ngăn Tủ", names, re.I):
+        context_id, model = "khi_ap", "gemini-3.5-flash-lite"
+    elif shelf or re.search(r"Tờ dặn|Ngăn thẻ|Hộp kho|Đèn |Bánh số|ấn bản", names, re.I):
+        context_id, model = "muc_luc", "gemini-3.1-flash-lite"
+    elif re.search(r"Trạm kiểm thẻ|Mật khẩu", names, re.I) or any(r.get("input_type") == "password" for r in refs):
+        context_id, model = "tien_sanh", cheapest_chat_model()
+    else:
+        context_id, model = None, "gemini-3.1-flash-lite"
+
+    # Phòng đơn giản tắt suy luận cho rẻ; lỗi lặp lại sẽ tự nâng bậc ở dưới.
+    effort = "none" if context_id in ("tien_sanh", "muc_luc") else "low"
+    reason = f"khu vực {context_id or 'chưa rõ'}"
+    if failures >= 2 or upgrade_requested:
+        model, effort = "gemini-3.8-flash", "medium"
+        reason = "lỗi lặp lại, nâng bậc model"
 
     return {
-        "model": cheapest_chat_model(),
-        "reasoning_effort": "low",
+        "model": model,
+        "reasoning_effort": effort,
         "max_output_tokens": None,
-        "temperature": None,
+        "temperature": 0.0,
         "send_image": False,
-        "use_visual_decision": False,
-        "context_id": None,
-        "subgoal": "",
-        "reason": "naive_baseline: dùng model chat rẻ nhất, chưa bật thị giác kệ ảnh",
+        "use_visual_decision": shelf,
+        "context_id": context_id,
+        "subgoal": context_id or "",
+        "reason": reason,
     }

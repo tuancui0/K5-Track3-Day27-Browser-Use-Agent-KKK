@@ -1,9 +1,15 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from harness.runtime.types import Snapshot, StepContext
+
+VALID_TYPES = frozenset({
+    "click_ref", "fill_ref", "select_ref", "check_ref", "navigate", "visual_triage_shelf",
+    "set_lock_wheels", "request_handoff", "wait", "done",
+})
 
 
 def run_agent_step(
@@ -35,20 +41,47 @@ def run_agent_step(
       kết hợp `call_decision` để phân loại nhanh, hay dựng vòng 2-call *Planner (`2.5-flash-lite`) ->
       Verifier (`3.5-flash-lite`)* cho riêng bước nhạy cảm (vẫn trong trần 3 calls/bước)?
     """
-    _ = snapshot
-    # [Bước TODO 6.1]: Tùy chọn nâng cấp — xử lý JSON lỗi, kết hợp `llm_tools["call_decision"]`,
-    # hoặc thêm bước Verifier kiểm tra lại hành động rủi ro cao trước khi trả về.
+    # Tới ô mã xác thực thì bàn giao ngay, không tốn lượt gọi model.
+    otp = next((r for r in snapshot.get("refs") or [] if r.get("autocomplete") == "one-time-code"), None)
+    if otp is not None:
+        return {"type": "request_handoff", "ref": otp.get("ref"), "reason": "bàn giao mã xác thực cho chủ thẻ"}
+
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
     send_img = bool(route.get("send_image", False) and not route.get("use_visual_decision", False))
-    resp = llm_tools["call_chat"](
-        system_prompt=sys_p,
-        user_text=user_text,
-        model=str(route.get("model") or ""),
-        reasoning_effort=str(route.get("reasoning_effort") or "default"),
-        max_output_tokens=route.get("max_output_tokens"),
-        temperature=route.get("temperature"),
-        send_image=send_img,
+
+    # Lượt 2 chỉ chạy khi lượt 1 trả JSON hỏng / thiếu "type" (vẫn trong trần 3 lượt mỗi bước).
+    for attempt in range(2):
+        resp = llm_tools["call_chat"](
+            system_prompt=sys_p,
+            user_text=user_text if attempt == 0 else user_text + "\n\nChỉ trả đúng một JSON object có khoá \"type\".",
+            model=str(route.get("model") or ""),
+            reasoning_effort=str(route.get("reasoning_effort") or "default"),
+            max_output_tokens=route.get("max_output_tokens"),
+            temperature=route.get("temperature"),
+            send_image=send_img,
+        )
+        parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
+        if isinstance(parsed, Mapping) and str(parsed.get("type") or "") in VALID_TYPES:
+            if parsed.get("type") == "set_lock_wheels":
+                return _reach_lock(snapshot) or dict(parsed)
+            return dict(parsed)
+    return None
+
+
+def _reach_lock(snapshot: Snapshot) -> dict[str, Any] | None:
+    """Model muốn xoay khoá khi chưa thấy bánh số (runtime sẽ chỉ `wait` và model lặp lại):
+    đóng cận cảnh đang che, hoặc mở hộp khoá. None nếu bánh số đã hiện hoặc không tìm ra nút."""
+    buttons = [r for r in snapshot.get("refs") or [] if r.get("role") == "button"]
+    if any(str(r.get("name", "")).startswith("Bánh số") for r in buttons):
+        return None
+    target = next((r for r in buttons if str(r.get("name", "")).startswith("Cất lại")), None) or next(
+        (r for r in buttons if r.get("region") == "Căn phòng" and re.search(r"Hộp kho|khóa đồng|khoá đồng", str(r.get("name", "")), re.I)),
+        None,
     )
-    parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    if target is None:
+        return None
+    return {
+        "type": "click_ref", "ref": target.get("ref"), "name": target.get("name"), "role": "button",
+        "region": target.get("region"), "reason": "mở ổ khoá trước khi xoay bánh số",
+    }

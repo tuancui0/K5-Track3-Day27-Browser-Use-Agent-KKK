@@ -120,13 +120,19 @@ def _distill_wallet(memory: dict[str, Any], text: str, step: int) -> None:
     """Tài khoản nhận + mức cọc chỉ lấy từ thẻ ví (có đủ cả hai nhãn), không lấy từ Sổ hay thông báo."""
     receiver = re.search(r"Tài khoản nhận[^\n:]*(?::|\n)\s*(TK(?:-[A-Z]+)*-\d+)", text)
     amount = re.search(r"Mức cọc[^\n\d:]*(?::|\n)?\s*(\d[\d.,]*)\s*đ", text)
+    receiver_code = receiver.group(1) if receiver else ""
     if not (receiver and amount):
-        return
-    _put_verified(memory, "wallet_receiver", receiver.group(1), durability="durable",
-                  channel="wallet_card", step=step, exact_text=receiver.group(1))
+        # Đề biến thể đổi nhãn: thẻ ví vẫn là cận cảnh có đúng 1 mã tài khoản và một dòng mức "cọc".
+        codes = set(re.findall(r"TK(?:-[A-Z]+)*-\d+", text))
+        amount = re.search(r"cọc[^\n\d]*\n?\s*(\d[\d.,]*)\s*đ", text, re.I)
+        if not (len(codes) == 1 and amount and "Mã ví" in text):
+            return
+        receiver_code = codes.pop()
+    _put_verified(memory, "wallet_receiver", receiver_code, durability="durable",
+                  channel="wallet_card", step=step, exact_text=receiver_code)
     _put_verified(memory, "deposit_amount", re.sub(r"\D", "", amount.group(1)), durability="durable",
                   channel="wallet_card", step=step, exact_text=amount.group(0))
-    memory["wallet_receiver"] = receiver.group(1)
+    memory["wallet_receiver"] = receiver_code
     memory["deposit_amount"] = re.sub(r"\D", "", amount.group(1))
 
 

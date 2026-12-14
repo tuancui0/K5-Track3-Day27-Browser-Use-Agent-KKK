@@ -109,11 +109,25 @@ def update_memory(
 
     # Kênh bằng chứng cố ý KHÁC "dom_text": số bước reset mỗi phòng, nên đối soát theo bước
     # của hạ tầng sẽ hạ cấp nhầm dữ kiện bền thu được ở phòng trước.
+    _keep_closeup_note(memory, refs, text)
     _distill_wallet(memory, text, step)
     _distill_digit(memory, text, step)
     _distill_stamp(memory, text, refs, statuses, step)
     _track_form(memory, refs, alerts, events, step)
     return memory
+
+
+def _keep_closeup_note(memory: dict[str, Any], refs: list[Any], text: str) -> None:
+    """Lưu chữ của cận cảnh đang mở (Tờ dặn, Hồ sơ, Quy chế...) để các bước sau đọc lại."""
+    closers = [str(r.get("name") or "") for r in refs if str(r.get("name") or "").startswith("Cất lại:")]
+    if len(closers) != 1:
+        return
+    title = closers[0].split(":", 1)[1].strip()
+    body = text.split("✕ Cất lại", 1)[1] if "✕ Cất lại" in text else text
+    notes = memory.get("_notes")
+    if not isinstance(notes, dict):
+        notes = memory["_notes"] = {}
+    notes[title] = body.strip()[:3000]
 
 
 def _distill_wallet(memory: dict[str, Any], text: str, step: int) -> None:

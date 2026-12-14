@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any, Callable, Mapping
 
+from harness.agent.rule_planner import plan
 from harness.runtime.types import Snapshot, StepContext
 
 VALID_TYPES = frozenset({
@@ -45,6 +46,13 @@ def run_agent_step(
     otp = next((r for r in snapshot.get("refs") or [] if r.get("autocomplete") == "one-time-code"), None)
     if otp is not None:
         return {"type": "request_handoff", "ref": otp.get("ref"), "reason": "bàn giao mã xác thực cho chủ thẻ"}
+
+    # Bước nhận ra chắc chắn thì giải bằng code, không tốn lượt gọi model.
+    planned = plan(snapshot, ctx)
+    if planned is not None:
+        if planned.get("type") == "set_lock_wheels":
+            return _reach_lock(snapshot) or planned
+        return planned
 
     sys_p = llm_tools["compose_system_prompt"](route.get("context_id"))
     user_text = str(ctx.get("compressed_prompt") or "")
